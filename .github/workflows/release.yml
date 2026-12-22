@@ -1,0 +1,88 @@
+name: Build Debian Packages
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build ${{ matrix.arch }} package
+    # Ubuntu 22.04 matches the "jammy" target in debian/changelog and keeps
+    # the resulting binaries compatible with older glibc versions.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            libtool \
+            make \
+            gcc \
+            dpkg-dev \
+            ca-certificates
+
+      - name: Resolve version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION="${TAG#v}"
+          CHANGELOG_VERSION="$(sed -n 's/^libip2proxy (\([^)]*\)).*/\1/p' debian/changelog | head -n 1)"
+          echo "Release tag: ${TAG} -> version ${VERSION}"
+          echo "debian/changelog version: ${CHANGELOG_VERSION}"
+          if [ -z "${VERSION}" ] || [ "${VERSION}" != "${CHANGELOG_VERSION}" ]; then
+            echo "::error::Release version (${VERSION}) does not match debian/changelog (${CHANGELOG_VERSION})"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build .deb package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          (cd scripts && bash build-deb.sh)
+          test -f "ip2proxy-${VERSION}.deb"
+          mv "ip2proxy-${VERSION}.deb" "ip2proxy-${VERSION}-${ARCH}.deb"
+
+      - name: Verify package metadata
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          PKG="ip2proxy-${VERSION}-${ARCH}.deb"
+          dpkg-deb --info "${PKG}"
+          dpkg-deb --contents "${PKG}"
+          test "$(dpkg-deb --field "${PKG}" Architecture)" = "${ARCH}"
+          test "$(dpkg-deb --field "${PKG}" Version)" = "${VERSION}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ip2proxy-${{ steps.version.outputs.version }}-${{ matrix.arch }}
+          path: ip2proxy-${{ steps.version.outputs.version }}-${{ matrix.arch }}.deb
+          if-no-files-found: error
+
+      - name: Upload package to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PKG: ip2proxy-${{ steps.version.outputs.version }}-${{ matrix.arch }}.deb
+        run: gh release upload "${TAG}" "${PKG}" --clobber
